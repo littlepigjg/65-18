@@ -1,3 +1,16 @@
+export type AutoResolveStrategy = 
+  | 'source'
+  | 'target'
+  | 'latest'
+  | 'larger'
+  | 'manual';
+
+export interface ConflictAutoResolveRule {
+  extension: string;
+  strategy: AutoResolveStrategy;
+  description?: string;
+}
+
 export interface SyncConfig {
   sourceDir: string;
   targetDir: string;
@@ -5,6 +18,7 @@ export interface SyncConfig {
   ignoredPatterns: string[];
   autoResolve: boolean;
   conflictStrategy: 'latest' | 'source' | 'target' | 'manual';
+  conflictAutoResolveRules: ConflictAutoResolveRule[];
 }
 
 export interface FileState {

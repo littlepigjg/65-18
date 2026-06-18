@@ -18,7 +18,17 @@ export async function initStorage(): Promise<void> {
       syncInterval: 5000,
       ignoredPatterns: ['node_modules', '.git', '*.tmp', '*.log'],
       autoResolve: false,
-      conflictStrategy: 'manual'
+      conflictStrategy: 'manual',
+      conflictAutoResolveRules: [
+        { extension: '.js', strategy: 'source', description: '代码文件：开发机是权威来源' },
+        { extension: '.ts', strategy: 'source', description: '代码文件：开发机是权威来源' },
+        { extension: '.md', strategy: 'latest', description: '文档文件：基于修改时间自动采用较新版本' },
+        { extension: '.txt', strategy: 'latest', description: '文档文件：基于修改时间自动采用较新版本' },
+        { extension: '.log', strategy: 'larger', description: '日志文件：采用较大文件因为更新的日志通常更大' },
+        { extension: '.json', strategy: 'latest', description: '配置文件：基于修改时间自动采用较新版本' },
+        { extension: '.yml', strategy: 'latest', description: '配置文件：基于修改时间自动采用较新版本' },
+        { extension: '.yaml', strategy: 'latest', description: '配置文件：基于修改时间自动采用较新版本' }
+      ]
     };
     await fs.writeJson(CONFIG_FILE, defaultConfig, { spaces: 2 });
   }

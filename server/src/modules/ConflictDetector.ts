@@ -1,6 +1,14 @@
 import { v4 as uuidv4 } from 'uuid';
-import { ConflictFile, FileState, SyncState } from '../types';
+import { ConflictFile, FileState, SyncState, SyncConfig } from '../types';
 import { getConfig, addConflict, getConflicts } from '../utils/storage';
+import { ConflictAutoResolver, AutoResolveResult } from './ConflictAutoResolver';
+
+export interface ConflictProcessingResult {
+  allConflicts: ConflictFile[];
+  autoResolved: ConflictFile[];
+  needsManual: ConflictFile[];
+  autoResolveResults: Map<string, AutoResolveResult>;
+}
 
 export class ConflictDetector {
   static detectConflicts(
@@ -29,6 +37,36 @@ export class ConflictDetector {
     }
 
     return conflicts;
+  }
+
+  static async detectAndProcessConflicts(
+    sourceFiles: FileState[],
+    targetFiles: FileState[],
+    syncState: SyncState,
+    config: SyncConfig
+  ): Promise<ConflictProcessingResult> {
+    const allConflicts = this.detectConflicts(sourceFiles, targetFiles, syncState);
+    const autoResolveResults = new Map<string, AutoResolveResult>();
+    const autoResolved: ConflictFile[] = [];
+    const needsManual: ConflictFile[] = [];
+
+    for (const conflict of allConflicts) {
+      const result = ConflictAutoResolver.tryAutoResolve(conflict, config);
+      autoResolveResults.set(conflict.id, result);
+
+      if (result.canResolve && result.resolution) {
+        autoResolved.push(conflict);
+      } else {
+        needsManual.push(conflict);
+      }
+    }
+
+    return {
+      allConflicts,
+      autoResolved,
+      needsManual,
+      autoResolveResults
+    };
   }
 
   private static checkConflict(

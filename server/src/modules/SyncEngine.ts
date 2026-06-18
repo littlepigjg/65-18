@@ -1,10 +1,11 @@
 import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 import { EventEmitter } from 'events';
-import { FileState, SyncRecord, SyncStatus, SyncConfig } from '../types';
+import { FileState, SyncRecord, SyncStatus, SyncConfig, ConflictFile } from '../types';
 import { getConfig, addSyncRecord, resolveConflict as resolveConflictStorage, getSyncRecords } from '../utils/storage';
 import { getFileState, walkDirectory, isIgnored, readTextFile } from '../utils/file';
 import { ConflictDetector } from './ConflictDetector';
+import { ConflictAutoResolver } from './ConflictAutoResolver';
 import { FileWatcher, FileChangeEvent, fileWatcher } from './FileWatcher';
 import { syncStateManager } from './SyncStateManager';
 import { FileSyncer } from './FileSyncer';
@@ -120,15 +121,43 @@ export class SyncEngine extends EventEmitter {
     const sourceFiles = await this.scanDirectory(config.sourceDir, 'source', config.ignoredPatterns);
     const targetFiles = await this.scanDirectory(config.targetDir, 'target', config.ignoredPatterns);
 
-    const newConflicts = ConflictDetector.detectConflicts(sourceFiles, targetFiles, syncState);
-    if (newConflicts.length > 0) {
-      await ConflictDetector.saveConflicts(newConflicts);
-      console.log(`[SyncEngine] Detected ${newConflicts.length} new conflicts`);
-      newConflicts.forEach(c => this.emit('conflict', c));
+    const processingResult = await ConflictDetector.detectAndProcessConflicts(
+      sourceFiles,
+      targetFiles,
+      syncState,
+      config
+    );
+
+    const { allConflicts, autoResolved, needsManual, autoResolveResults } = processingResult;
+
+    if (autoResolved.length > 0) {
+      console.log(`[SyncEngine] Auto-resolving ${autoResolved.length} conflicts...`);
+      for (const conflict of autoResolved) {
+        const result = autoResolveResults.get(conflict.id);
+        if (result && result.resolution) {
+          try {
+            await this.resolveConflict(conflict.id, result.resolution, undefined, true, conflict);
+            console.log(`[SyncEngine] Auto-resolved: ${conflict.filePath} (${result.resolution})`);
+          } catch (error) {
+            console.error(`[SyncEngine] Failed to auto-resolve ${conflict.filePath}:`, error);
+            needsManual.push(conflict);
+          }
+        }
+      }
+    }
+
+    if (needsManual.length > 0) {
+      await ConflictDetector.saveConflicts(needsManual);
+      console.log(`[SyncEngine] ${needsManual.length} conflicts need manual resolution`);
+      needsManual.forEach(c => this.emit('conflict', c));
+    }
+
+    if (allConflicts.length > 0) {
+      console.log(`[SyncEngine] Total conflicts detected: ${allConflicts.length}, auto-resolved: ${autoResolved.length}, manual: ${needsManual.length}`);
     }
 
     const existingConflictPaths = await ConflictDetector.getAllConflictPaths();
-    const newConflictPaths = new Set(newConflicts.map(c => c.filePath));
+    const newConflictPaths = new Set(needsManual.map(c => c.filePath));
     const conflictPaths = new Set([...existingConflictPaths, ...newConflictPaths]);
 
     if (existingConflictPaths.size > 0) {
@@ -222,15 +251,33 @@ export class SyncEngine extends EventEmitter {
       const targetFile = await getFileState(targetFilePath, config.targetDir, 'target');
       const lastState = syncState.files[change.path];
 
-      const newConflicts = ConflictDetector.detectConflicts(
+      const processingResult = await ConflictDetector.detectAndProcessConflicts(
         sourceFile ? [sourceFile] : [],
         targetFile ? [targetFile] : [],
-        syncState
+        syncState,
+        config
       );
 
-      if (newConflicts.length > 0) {
-        await ConflictDetector.saveConflicts(newConflicts);
-        newConflicts.forEach(c => this.emit('conflict', c));
+      const { autoResolved, needsManual, autoResolveResults } = processingResult;
+
+      if (autoResolved.length > 0) {
+        for (const conflict of autoResolved) {
+          const result = autoResolveResults.get(conflict.id);
+          if (result && result.resolution) {
+            try {
+              await this.resolveConflict(conflict.id, result.resolution, undefined, true, conflict);
+              console.log(`[SyncEngine] Auto-resolved: ${conflict.filePath} (${result.resolution})`);
+            } catch (error) {
+              console.error(`[SyncEngine] Failed to auto-resolve ${conflict.filePath}:`, error);
+              needsManual.push(conflict);
+            }
+          }
+        }
+      }
+
+      if (needsManual.length > 0) {
+        await ConflictDetector.saveConflicts(needsManual);
+        needsManual.forEach(c => this.emit('conflict', c));
         continue;
       }
 
@@ -286,8 +333,14 @@ export class SyncEngine extends EventEmitter {
     return fileStates;
   }
 
-  async resolveConflict(conflictId: string, resolution: 'source' | 'target' | 'merge', mergedContent?: string): Promise<void> {
-    const conflict = await ConflictDetector.getConflictById(conflictId);
+  async resolveConflict(conflictId: string, resolution: 'source' | 'target' | 'merge', mergedContent?: string, isAutoResolve: boolean = false, tempConflict?: ConflictFile): Promise<void> {
+    let conflict = await ConflictDetector.getConflictById(conflictId);
+    
+    if (!conflict && tempConflict) {
+      conflict = tempConflict;
+      await ConflictDetector.saveConflicts([conflict]);
+    }
+    
     if (!conflict) {
       throw new Error('Conflict not found');
     }
@@ -296,6 +349,7 @@ export class SyncEngine extends EventEmitter {
     const sourcePath = path.join(config.sourceDir, conflict.filePath);
     const targetPath = path.join(config.targetDir, conflict.filePath);
 
+    const autoResolveLabel = isAutoResolve ? ' (auto-resolve)' : '';
     const record: SyncRecord = {
       id: uuidv4(),
       timestamp: Date.now(),
@@ -303,7 +357,7 @@ export class SyncEngine extends EventEmitter {
       filePath: conflict.filePath,
       source: resolution === 'source' ? 'source' : 'target',
       status: 'pending',
-      message: `Resolved conflict by choosing ${resolution} version`
+      message: `Resolved conflict by choosing ${resolution} version${autoResolveLabel}`
     };
 
     try {
